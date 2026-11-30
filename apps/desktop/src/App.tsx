@@ -2337,6 +2337,11 @@ export function App() {
   const [browserStateBySession, setBrowserStateBySession] = useState<Record<string, BrowserSessionState>>({});
   const [rightPanelWidth, setRightPanelWidth] = useState(() => loadRightPanelWidth());
   const rightPanelOpenRef = useRef(false);
+  const rightPanelWindowAppliedRef = useRef(0);
+  const rightPanelWindowQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const rightPanelWindowResizeGuardUntilRef = useRef(0);
+  const rightPanelObservedWindowWidthRef = useRef(window.innerWidth);
+  const rightPanelWidthChangedByWindowResizeRef = useRef(false);
   const [envPopoverOpen, setEnvPopoverOpen] = useState(false);
   const [contextUsageOpen, setContextUsageOpen] = useState(false);
   const [compactedMessageCount, setCompactedMessageCount] = useState(0);
@@ -2348,10 +2353,30 @@ export function App() {
 
   useEffect(() => {
     const onResize = () => {
-      if (rightPanelOpenRef.current) return;
+      const currentWidth = window.innerWidth;
+      const previousWidth = rightPanelObservedWindowWidthRef.current;
+      rightPanelObservedWindowWidthRef.current = currentWidth;
+      if (!rightPanelOpenRef.current) {
+        setRightPanelWidth((current) => {
+          const next = clampRightPanelWidth(current, currentWidth);
+          if (next !== current) saveRightPanelWidth(next);
+          return next;
+        });
+        return;
+      }
+      if (performance.now() < rightPanelWindowResizeGuardUntilRef.current) return;
+      const windowDelta = currentWidth - previousWidth;
+      if (Math.abs(windowDelta) < RIGHT_PANEL_WINDOW_WIDTH_EPSILON) return;
       setRightPanelWidth((current) => {
-        const next = clampRightPanelWidth(current);
-        if (next !== current) saveRightPanelWidth(next);
+        const next = clampRightPanelWidth(current + windowDelta, currentWidth);
+        const appliedDelta = next - current;
+        if (Math.abs(appliedDelta) < RIGHT_PANEL_WINDOW_WIDTH_EPSILON) return current;
+        rightPanelWindowAppliedRef.current = Math.max(
+          0,
+          rightPanelWindowAppliedRef.current + appliedDelta,
+        );
+        rightPanelWidthChangedByWindowResizeRef.current = true;
+        saveRightPanelWidth(next);
         return next;
       });
     };
@@ -2419,18 +2444,22 @@ export function App() {
     "review",
   );
   rightPanelOpenRef.current = rightPanelOpen;
-  const rightPanelWindowAppliedRef = useRef(0);
-  const rightPanelWindowQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     if (!isTauriRuntime) return;
+    if (rightPanelWidthChangedByWindowResizeRef.current) {
+      rightPanelWidthChangedByWindowResizeRef.current = false;
+      return;
+    }
     const targetContribution = rightPanelOpen ? rightPanelWidth : 0;
     rightPanelWindowQueueRef.current = rightPanelWindowQueueRef.current
       .catch(() => undefined)
       .then(async () => {
         const delta = targetContribution - rightPanelWindowAppliedRef.current;
         if (Math.abs(delta) < RIGHT_PANEL_WINDOW_WIDTH_EPSILON) return;
+        rightPanelWindowResizeGuardUntilRef.current = performance.now() + 200;
         const appliedDelta = await resizeMainWindowByRightPanel(delta);
+        rightPanelObservedWindowWidthRef.current = window.innerWidth;
         rightPanelWindowAppliedRef.current = Math.max(
           0,
           rightPanelWindowAppliedRef.current + appliedDelta,

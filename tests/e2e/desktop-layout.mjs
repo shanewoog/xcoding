@@ -299,9 +299,16 @@ async function main() {
     "the right panel must never overlay the chat",
   );
   assert.ok(
+    appSource.includes("rightPanelObservedWindowWidthRef") &&
+      appSource.includes("rightPanelWidthChangedByWindowResizeRef") &&
+      appSource.includes("const windowDelta = currentWidth - previousWidth") &&
+      appSource.includes("clampRightPanelWidth(current + windowDelta, currentWidth)"),
+    "native window resizing must expand the right panel instead of the chat column",
+  );
+  assert.ok(
     appSource.includes("resizeMainWindowByRightPanel") &&
       appSource.includes("rightPanelWindowAppliedRef") &&
-      appSource.includes("if (rightPanelOpenRef.current) return;") &&
+      appSource.includes("rightPanelWindowResizeGuardUntilRef") &&
       appSource.includes("new LogicalSize") &&
       appSource.includes("currentMonitor()"),
     "opening the right panel must widen the app window instead of shrinking the chat",
