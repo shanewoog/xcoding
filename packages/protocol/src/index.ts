@@ -699,6 +699,12 @@ export type SessionEvent =
       summary: string;
     }
   | {
+      type: "tool_output";
+      session_id: string;
+      tool_call_id: string;
+      tail: string;
+    }
+  | {
       type: "patch_preview";
       session_id: string;
       preview: PatchPreview;

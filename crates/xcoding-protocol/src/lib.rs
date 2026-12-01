@@ -1399,6 +1399,12 @@ pub enum SessionEvent {
         success: bool,
         summary: String,
     },
+    /// A non-persisted snapshot of a running foreground command's output tail.
+    ToolOutput {
+        session_id: Uuid,
+        tool_call_id: String,
+        tail: String,
+    },
     PatchPreview {
         session_id: Uuid,
         preview: PatchPreview,
@@ -2145,6 +2151,33 @@ mod tests {
                     "type": "text_delta",
                     "session_id": session_id,
                     "delta": "Hello"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn serializes_tool_output_event() {
+        let session_id = Uuid::nil();
+        let notification = JsonRpcNotification::new(
+            "session.event",
+            SessionEvent::ToolOutput {
+                session_id,
+                tool_call_id: "call-1".to_owned(),
+                tail: "progress 1\n".to_owned(),
+            },
+        );
+
+        assert_eq!(
+            serde_json::to_value(notification).expect("notification serializes"),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "type": "tool_output",
+                    "session_id": session_id,
+                    "tool_call_id": "call-1",
+                    "tail": "progress 1\n"
                 }
             })
         );

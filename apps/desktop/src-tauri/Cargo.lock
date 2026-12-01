@@ -5361,7 +5361,7 @@ dependencies = [
 
 [[package]]
 name = "xcoding-desktop"
-version = "1.1.26"
+version = "1.1.27"
 dependencies = [
  "dotenvy",
  "futures-util",

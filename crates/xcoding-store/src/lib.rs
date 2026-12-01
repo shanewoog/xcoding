@@ -2697,6 +2697,7 @@ fn session_id_for_event(event: &SessionEvent) -> Uuid {
         | SessionEvent::Plan { session_id, .. }
         | SessionEvent::ToolStart { session_id, .. }
         | SessionEvent::ToolEnd { session_id, .. }
+        | SessionEvent::ToolOutput { session_id, .. }
         | SessionEvent::PatchPreview { session_id, .. }
         | SessionEvent::ApprovalRequested { session_id, .. }
         | SessionEvent::RestorePointRolledBack { session_id, .. }

@@ -96,6 +96,7 @@ export function eventActivity(
   sequence: string,
   locale: Locale = "en",
 ): ActivityItem | null {
+  if (event.type === "tool_output") return null;
   // Plan refreshes already render as the step list, so they add no activity row.
   if (
     (event.type === "tool_start" || event.type === "tool_end") &&

@@ -557,6 +557,9 @@ type InlineActivityEntry = {
   removed?: number;
   fileExisted?: boolean;
   summary?: string;
+  timeoutSeconds?: number;
+  background?: boolean;
+  outputTail?: string;
 };
 
 function applyPatchCounts(argumentsJson: Record<string, unknown>): { path: string; fileExisted: boolean; added: number; removed: number } {
@@ -594,6 +597,11 @@ function buildInlineActivityStart(toolCall: ToolCallLike, createdAt: string, loc
     };
   }
   if (toolCall.name === "run_command") {
+    const background = toolCall.arguments.background === true;
+    const rawTimeout = toolCall.arguments.timeout_seconds;
+    const requestedTimeout = typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+      ? Math.min(3600, Math.max(1, Math.floor(rawTimeout)))
+      : 600;
     return {
       id: toolCall.id,
       kind: "command",
@@ -601,6 +609,8 @@ function buildInlineActivityStart(toolCall: ToolCallLike, createdAt: string, loc
       command: runCommandPreview(toolCall.arguments),
       state: "running",
       created_at: createdAt,
+      timeoutSeconds: background ? undefined : requestedTimeout,
+      background,
     };
   }
   return null;
@@ -1545,6 +1555,43 @@ function formatRunElapsed(startedAt: number, now: number): string {
   return formatDurationSeconds((now - startedAt) / 1000);
 }
 
+function InlineActivityRunningStatus({ entry, locale }: { entry: InlineActivityEntry; locale: Locale }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [entry.id]);
+  const startedAt = Date.parse(entry.created_at);
+  const elapsedSeconds = Number.isFinite(startedAt) ? Math.max(0, (now - startedAt) / 1000) : 0;
+  const timeoutSeconds = entry.background ? undefined : entry.timeoutSeconds;
+  const remainingSeconds = timeoutSeconds == null ? null : Math.max(0, timeoutSeconds - elapsedSeconds);
+  const current = entry.kind === "command" ? entry.command : entry.path;
+  return (
+    <span className="inline-activity-running-status" title={current}>
+      <code className="inline-activity-running-command">{current || entry.label}</code>
+      <span className="inline-activity-running-meta">{t(locale, "activity.commandRunning", { elapsed: formatDurationSeconds(elapsedSeconds) })}</span>
+      {remainingSeconds !== null ? (
+        <span className="inline-activity-running-meta">{t(locale, "activity.commandTimeoutRemaining", { remaining: formatDurationSeconds(remainingSeconds) })}</span>
+      ) : null}
+      {entry.outputTail ? (
+        <span className="inline-activity-running-hint">{t(locale, "activity.commandOutputAfterFinish")}</span>
+      ) : (
+        <span className="inline-activity-running-hint">{t(locale, "activity.commandWaitingOutput")}</span>
+      )}
+    </span>
+  );
+}
+
+function InlineActivityOutput({ output }: { output: string }) {
+  const ref = useRef<HTMLPreElement>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [output]);
+  return <pre ref={ref} className="inline-activity-output">{output}</pre>;
+}
+
 function formatMillisecondsAsDuration(milliseconds: number): string {
   return formatDurationSeconds(milliseconds / 1000);
 }
@@ -1828,6 +1875,14 @@ function ReviewMarkdownSummary({
 
 function InlineActivityList({ items, locale }: { items: InlineActivityEntry[]; locale: Locale }) {
   if (items.length === 0) return null;
+  const runningEntry = [...items]
+    .reverse()
+    .find((entry) => entry.kind === "command" && entry.state === "running");
+  const timedOutEntry = items.find((entry) =>
+    entry.kind === "command" &&
+    entry.state === "failed" &&
+    /timed\s*out|timeout/i.test(entry.summary ?? ""),
+  );
   const groupState = items.some((entry) => entry.state === "running")
     ? "running"
     : items.some((entry) => entry.state === "failed")
@@ -1855,6 +1910,13 @@ function InlineActivityList({ items, locale }: { items: InlineActivityEntry[]; l
           <span className={`inline-activity-dot ${groupState}`} aria-hidden="true" />
         )}
         <span className="inline-activity-group-status">{groupStatus}</span>
+        {runningEntry ? <InlineActivityRunningStatus entry={runningEntry} locale={locale} /> : null}
+        {timedOutEntry?.summary ? (
+          <span className="inline-activity-timeout-notice">
+            <span className="inline-activity-timeout-label">{t(locale, "activity.commandTimedOut")}</span>
+            <span>{timedOutEntry.summary}</span>
+          </span>
+        ) : null}
       </summary>
       <div className="inline-activity">
         {items.map((entry) => {
@@ -1870,6 +1932,18 @@ function InlineActivityList({ items, locale }: { items: InlineActivityEntry[]; l
                 <div className="inline-activity-detail">
                   <code>{entry.command}</code>
                   {entry.summary ? <p className="inline-activity-summary">{entry.summary}</p> : null}
+                  {entry.outputTail ? (
+                    <div className="inline-activity-live-output">
+                      <span className="inline-activity-live-output-label">{t(locale, "activity.commandLiveOutput")}</span>
+                      <InlineActivityOutput output={entry.outputTail} />
+                    </div>
+                  ) : (
+                    <p className="inline-activity-summary">
+                      {entry.state === "running"
+                        ? t(locale, "activity.commandWaitingOutput")
+                        : t(locale, "activity.commandNoOutput")}
+                    </p>
+                  )}
                 </div>
               </details>
             );
@@ -3799,6 +3873,17 @@ export function App() {
           setPendingAction(null);
           setApprovalSummary(null);
         }
+      }
+      if (payload.type === "tool_output") {
+        setInlineActivityBySession((current) => ({
+          ...current,
+          [sid]: (current[sid] || []).map((item) =>
+            item.id === payload.tool_call_id
+              ? { ...item, outputTail: payload.tail }
+              : item,
+          ),
+        }));
+        return;
       }
       if (payload.type === "tool_start" || payload.type === "tool_end") {
         if (payload.tool_call.name === "apply_patch" || payload.tool_call.name === "run_command") {
@@ -8102,7 +8187,7 @@ export function App() {
                   <div className="message-body">{message.role === "assistant" ? <AssistantMessageBody content={message.content} onOpenLink={openAssistantLink} /> : message.content}</div>
                 </div>
                 {message.role === "assistant" ? (
-                  <InlineActivityList items={inlineActivityBuckets.get(message.id) || []} locale={locale} />
+                  <InlineActivityList key={`${activeSessionStateKey}:${message.id}:inline-activity`} items={inlineActivityBuckets.get(message.id) || []} locale={locale} />
                 ) : null}
                 {message.role === "assistant" ? (
                   <MemoryCitations items={memoryCitationsByMessage[message.id] || []} locale={locale} />
@@ -8157,7 +8242,7 @@ export function App() {
               </article>
             );
           })}
-          {pendingInlineActivity.length > 0 ? <InlineActivityList items={pendingInlineActivity} locale={locale} /> : null}
+          {pendingInlineActivity.length > 0 ? <InlineActivityList key={`${activeSessionStateKey}:pending-inline-activity`} items={pendingInlineActivity} locale={locale} /> : null}
           {activeFollowUps.map((item, index) => {
             const statusLabel = item.status === "queued"
               ? t(locale, "composer.queueStateQueued")

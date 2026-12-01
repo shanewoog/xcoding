@@ -263,9 +263,62 @@ async function main() {
     inlineActivityListSource.includes('t(locale, "activity.toolCalls", { count: items.length })'),
     "inline tool activity summaries should show the item count",
   );
+  assert.ok(
+    appSource.includes("function InlineActivityRunningStatus(") &&
+      appSource.includes("window.setInterval(() => setNow(Date.now()), 1_000)") &&
+      appSource.includes('t(locale, "activity.commandRunning", { elapsed: formatDurationSeconds(elapsedSeconds) })'),
+    "running inline activity should show a live elapsed time",
+  );
+  assert.ok(
+    appSource.includes('t(locale, "activity.commandTimeoutRemaining", { remaining: formatDurationSeconds(remainingSeconds) })') &&
+      appSource.includes("remainingSeconds !== null") &&
+      appSource.includes('t(locale, "activity.commandOutputAfterFinish")'),
+    "running inline activity should expose remaining time and a long-running hint",
+  );
+  assert.ok(
+    inlineActivityListSource.includes("<InlineActivityRunningStatus") &&
+      appSource.includes('entry.kind === "command" && entry.state === "running"') &&
+      inlineActivityListSource.includes("timedOutEntry?.summary") &&
+      appSource.includes("inline-activity-timeout-notice"),
+    "running and timed-out inline activity should be visible without expanding details",
+  );
+  assert.ok(
+    appSource.includes("timeoutSeconds: background ? undefined : requestedTimeout") &&
+      appSource.includes("const requestedTimeout = typeof rawTimeout === \"number\""),
+    "inline command activity should retain the effective timeout for progress display",
+  );
+  assert.ok(
+    appSource.includes("key={`${activeSessionStateKey}:pending-inline-activity`}") &&
+      appSource.includes("key={`${activeSessionStateKey}:${message.id}:inline-activity`}"),
+    "inline activity expansion state should be isolated by session and message",
+  );
+  assert.ok(
+    activitySource.includes('if (event.type === "tool_output") return null;') &&
+      appSource.includes('if (payload.type === "tool_output")') &&
+      appSource.includes("outputTail: payload.tail"),
+    "live command output should update inline activity without creating duplicate activity entries",
+  );
+  assert.ok(
+    appSource.includes("function InlineActivityOutput(") &&
+      appSource.includes("node.scrollTop = node.scrollHeight") &&
+      cssSource.includes(".inline-activity-output") &&
+      appSource.includes('t(locale, "activity.commandLiveOutput")') &&
+      appSource.includes('t(locale, "activity.commandWaitingOutput")') &&
+      appSource.includes('t(locale, "activity.commandNoOutput")') &&
+      appSource.includes('t(locale, "activity.commandOutputAfterFinish")'),
+    "expanded running commands should render a live, auto-scrolling output tail with explicit empty states",
+  );
   assert.ok(cssSource.includes(".inline-activity-group[open]"), "expanded inline tool activity groups should be styled");
   assert.ok(i18nSource.includes('"activity.toolCalls": "Tool calls: {count}"'), "tool activity count should be localized in English");
   assert.ok(i18nSource.includes('"activity.toolCalls": "工具调用 {count} 项"'), "tool activity count should be localized in Chinese");
+  assert.ok(i18nSource.includes('"activity.commandRunning": "Running for {elapsed}"'), "running command status should be localized in English");
+  assert.ok(i18nSource.includes('"activity.commandRunning": "已运行 {elapsed}"'), "running command status should be localized in Chinese");
+  assert.ok(i18nSource.includes('"activity.commandTimeoutRemaining": "Time left: {remaining}"'), "remaining command time should be localized in English");
+  assert.ok(i18nSource.includes('"activity.commandTimeoutRemaining": "剩余 {remaining}"'), "remaining command time should be localized in Chinese");
+  assert.ok(i18nSource.includes('"activity.commandOutputAfterFinish": "Command is still running. Expand details to view live output."'), "long-running command hint should be localized in English");
+  assert.ok(i18nSource.includes('"activity.commandOutputAfterFinish": "命令仍在运行，展开详情可查看实时输出。"'), "long-running command hint should be localized in Chinese");
+  assert.ok(i18nSource.includes('"activity.commandTimedOut": "Command timed out"'), "timed-out command status should be localized in English");
+  assert.ok(i18nSource.includes('"activity.commandTimedOut": "命令已超时"'), "timed-out command status should be localized in Chinese");
 
   // Describing an attachment from an earlier turn must not read as if the
   // message just sent carries an image.

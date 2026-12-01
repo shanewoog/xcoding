@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -34,7 +34,13 @@ use xcoding_providers::{
     ProviderEvent, ProviderToolCall, RawResponsesStream, ToolDefinition, load_user_config,
     normalize_base_url, provider_retry_delay, recover_leaked_dsml_tool_calls,
 };
-use xcoding_tools::{ToolError, ToolExecution, ToolRegistry, is_local_api_request};
+use xcoding_tools::{
+    ToolError, ToolExecution, ToolOutputObserver, ToolRegistry, is_local_api_request,
+};
+
+const LIVE_TOOL_OUTPUT_WINDOW_BYTES: usize = 32 * 1024;
+const LIVE_TOOL_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+const LIVE_TOOL_OUTPUT_INTERVAL: Duration = Duration::from_millis(100);
 
 const CONTEXT_COMPACTION_KEEP_RECENT_MESSAGES: usize = 8;
 const IMAGE_CONTEXT_TOKEN_ESTIMATE: usize = 2_000;
@@ -2687,7 +2693,29 @@ fn overflow_trim_drop_count(conv_count: usize) -> Option<usize> {
 /// Stream chunks are delivered to the live client but are not durable replay events.
 /// Persisting every chunk would turn one model response into thousands of SQLite writes.
 fn should_persist_session_event(event: &SessionEvent) -> bool {
-    !matches!(event, SessionEvent::TextDelta { .. })
+    !matches!(
+        event,
+        SessionEvent::TextDelta { .. } | SessionEvent::ToolOutput { .. }
+    )
+}
+
+fn append_live_tool_output(buffer: &mut Vec<u8>, chunk: &[u8]) {
+    buffer.extend_from_slice(chunk);
+    if buffer.len() > LIVE_TOOL_OUTPUT_WINDOW_BYTES {
+        let mut excess = buffer.len() - LIVE_TOOL_OUTPUT_WINDOW_BYTES;
+        while excess < buffer.len() && buffer[excess] & 0b1100_0000 == 0b1000_0000 {
+            excess += 1;
+        }
+        buffer.drain(..excess);
+    }
+}
+
+fn live_tool_output_tail(buffer: &[u8]) -> String {
+    let mut start = buffer.len().saturating_sub(LIVE_TOOL_OUTPUT_TAIL_BYTES);
+    while start < buffer.len() && buffer[start] & 0b1100_0000 == 0b1000_0000 {
+        start += 1;
+    }
+    String::from_utf8_lossy(&buffer[start..]).into_owned()
 }
 
 fn redact_tool_call_for_event(tool_call: &ToolCall) -> ToolCall {
@@ -2721,6 +2749,15 @@ fn redact_tool_call_event(event: SessionEvent) -> SessionEvent {
             tool_call: redact_tool_call_for_event(&tool_call),
             success,
             summary: redact_sensitive_text_output(&summary),
+        },
+        SessionEvent::ToolOutput {
+            session_id,
+            tool_call_id,
+            tail,
+        } => SessionEvent::ToolOutput {
+            session_id,
+            tool_call_id,
+            tail: redact_sensitive_text_output(&tail),
         },
         SessionEvent::ApprovalRequested {
             session_id,
@@ -5142,6 +5179,91 @@ impl<'a> AgentService<'a> {
         Ok(summary)
     }
 
+    async fn execute_run_command_with_output<F>(
+        &self,
+        session: &Session,
+        tools: &ToolRegistry,
+        tool_call: &ToolCall,
+        on_event: &mut F,
+    ) -> Result<Result<ToolExecution, ToolError>, AgentError>
+    where
+        F: FnMut(SessionEvent),
+    {
+        let session_id = session.id;
+        let probe = self.core.cancel_probe();
+        let workspace = session.workspace_root.clone();
+        let plugin_config = tools.plugin_config().clone();
+        let tool_call_id = tool_call.id.clone();
+        let worker_call = tool_call.clone();
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let observer: ToolOutputObserver = Arc::new(move |chunk: &[u8]| {
+            let _ = output_tx.send(chunk.to_vec());
+        });
+        let mut task = tokio::task::spawn_blocking(move || {
+            let tools = ToolRegistry::new_with_plugin_config(&workspace, plugin_config)?;
+            tools.execute_authorized_cancellable_with_output(
+                &worker_call,
+                &|| probe.is_cancelled(session_id),
+                Some(&observer),
+            )
+        });
+
+        let mut buffer = Vec::new();
+        let mut dirty = false;
+        let mut output_closed = false;
+        let mut ticker = tokio::time::interval(LIVE_TOOL_OUTPUT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        let joined = loop {
+            tokio::select! {
+                chunk = output_rx.recv(), if !output_closed => {
+                    match chunk {
+                        Some(chunk) => {
+                            append_live_tool_output(&mut buffer, &chunk);
+                            dirty = true;
+                            while let Ok(chunk) = output_rx.try_recv() {
+                                append_live_tool_output(&mut buffer, &chunk);
+                            }
+                        }
+                        None => output_closed = true,
+                    }
+                }
+                _ = ticker.tick() => {
+                    if dirty {
+                        self.emit(
+                            on_event,
+                            SessionEvent::ToolOutput {
+                                session_id,
+                                tool_call_id: tool_call_id.clone(),
+                                tail: live_tool_output_tail(&buffer),
+                            },
+                        );
+                        dirty = false;
+                    }
+                }
+                joined = &mut task => break joined,
+            }
+        };
+        while let Ok(chunk) = output_rx.try_recv() {
+            append_live_tool_output(&mut buffer, &chunk);
+        }
+        self.emit(
+            on_event,
+            SessionEvent::ToolOutput {
+                session_id,
+                tool_call_id,
+                tail: live_tool_output_tail(&buffer),
+            },
+        );
+
+        match joined {
+            Ok(result) => Ok(result),
+            Err(error) => Err(AgentError::InvalidProviderToolCall(format!(
+                "tool worker failed: {error}"
+            ))),
+        }
+    }
+
     async fn execute_and_record<F>(
         &self,
         session: &Session,
@@ -5187,19 +5309,32 @@ impl<'a> AgentService<'a> {
         } else if tool_call.name == ToolName::Mcp {
             execute_mcp_tool(mcp, tool_call)
         } else if tool_call.name == ToolName::RunCommand {
-            // Run commands off the async runtime so the server can accept cancel RPC.
-            let probe = self.core.cancel_probe();
-            let workspace = session.workspace_root.clone();
-            let plugin_config = tools.plugin_config().clone();
-            let tool_call = tool_call.clone();
-            tokio::task::spawn_blocking(move || {
-                let tools = ToolRegistry::new_with_plugin_config(&workspace, plugin_config)?;
-                tools.execute_authorized_cancellable(&tool_call, &|| probe.is_cancelled(session_id))
-            })
-            .await
-            .map_err(|error| {
-                AgentError::InvalidProviderToolCall(format!("tool worker failed: {error}"))
-            })?
+            let is_background = tool_call
+                .arguments
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_background {
+                // Background launches intentionally have no live pipe; their
+                // output remains in the background log reported by the tool.
+                let probe = self.core.cancel_probe();
+                let workspace = session.workspace_root.clone();
+                let plugin_config = tools.plugin_config().clone();
+                let tool_call = tool_call.clone();
+                tokio::task::spawn_blocking(move || {
+                    let tools = ToolRegistry::new_with_plugin_config(&workspace, plugin_config)?;
+                    tools.execute_authorized_cancellable(&tool_call, &|| {
+                        probe.is_cancelled(session_id)
+                    })
+                })
+                .await
+                .map_err(|error| {
+                    AgentError::InvalidProviderToolCall(format!("tool worker failed: {error}"))
+                })?
+            } else {
+                self.execute_run_command_with_output(session, tools, tool_call, on_event)
+                    .await?
+            }
         } else {
             let is_cancelled = || self.core.is_session_cancelled(session_id).unwrap_or(false);
             tools.execute_authorized_cancellable(tool_call, &is_cancelled)
@@ -6017,8 +6152,8 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "run_command".to_owned(),
-            description: "Run an approved executable with an argument vector, by default in the workspace root. Never use a shell, and never use `start` or `Start-Process` to detach a program: launch it directly instead. Pass cwd to run in a workspace subdirectory, which is required for a service that finds its migrations, config, or assets by relative path. By default the call runs to completion, the whole spawned process tree is terminated when it returns, and a process that never exits is killed at the timeout with output=timed_out true plus whatever it printed. To start a project's own background service and keep it running, pass background=true: it is not terminated with the call, its output is written to log_path, and it returns either a live pid or exited_immediately=true with the exit code and log_tail when the service died on startup. When starting a service that listens on a port, always pass ready_port: the call then waits for that port and returns ready=true with the service url, or success=false with ready=false plus log_tail, so no separate health-check command is needed.".to_owned(),
-            parameters: json!({ "type": "object", "properties": { "executable": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string", "description": "Workspace-relative directory to run in; defaults to the workspace root. Note the executable path itself always resolves from the workspace root" }, "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "description": "Wall-clock bound; defaults to 600. Ignored when background is true" }, "background": { "type": "boolean", "description": "Launch and return immediately, leaving the process running after the call; output goes to the returned log_path, which read_file can inspect later. Defaults to false" }, "ready_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Local port the background service must accept connections on before this call reports success. Use it whenever background=true starts an HTTP or TCP service; the result carries ready, url, and waited_ms" }, "ready_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 120, "description": "How long to wait for ready_port; defaults to 15" } }, "required": ["executable"] }),
+            description: "Run an approved executable with an argument vector, by default in the workspace root. Never use a shell, and never use `start` or `Start-Process` to detach a program: launch it directly instead. Pass cwd to run in a workspace subdirectory, which is required for a service that finds its migrations, config, or assets by relative path. By default the call runs to completion, the whole spawned process tree is terminated when it returns, and a process that never exits is killed at the timeout with output=timed_out true plus whatever it printed. For long-running work such as installs, downloads, dependency resolution, or builds expected to exceed a few minutes, prefer background=true and inspect log_path later with read_file; split the work into short verifiable steps when possible. To start a project's own background service and keep it running, pass background=true: it is not terminated with the call, its output is written to log_path, and it returns either a live pid or exited_immediately=true with the exit code and log_tail when the service died on startup. When starting a service that listens on a port, always pass ready_port: the call then waits for that port and returns ready=true with the service url, or success=false with ready=false plus log_tail, so no separate health-check command is needed.".to_owned(),
+            parameters: json!({ "type": "object", "properties": { "executable": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } }, "cwd": { "type": "string", "description": "Workspace-relative directory to run in; defaults to the workspace root. Note the executable path itself always resolves from the workspace root" }, "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "description": "Wall-clock bound; defaults to 600. Ignored when background is true" }, "background": { "type": "boolean", "description": "Launch and return immediately, leaving the process running after the call; use this for long-running installs, downloads, dependency resolution, or services. Output goes to the returned log_path, which read_file can inspect later. Defaults to false" }, "ready_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Local port the background service must accept connections on before this call reports success. Use it whenever background=true starts an HTTP or TCP service; the result carries ready, url, and waited_ms" }, "ready_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 120, "description": "How long to wait for ready_port; defaults to 15" } }, "required": ["executable"] }),
         },
         ToolDefinition {
             name: "git_status".to_owned(),
@@ -8457,6 +8592,79 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [event] if matches!(event.event, SessionEvent::SessionCancelled { .. }))
         );
+    }
+
+    #[test]
+    fn tool_output_is_delivered_but_not_persisted() {
+        let core = CoreService::in_memory().expect("in-memory core starts");
+        let session = core
+            .start_chat(ChatParams {
+                workspace_root: "D:/work/demo".to_owned(),
+                message: "hello".to_owned(),
+                mode: None,
+                provider: None,
+                model: Some("test-model".to_owned()),
+                title: None,
+                session_id: None,
+                images: None,
+            })
+            .expect("session starts");
+        let agent = AgentService::new(&core);
+        let mut delivered = Vec::new();
+
+        agent.emit(
+            &mut |event| delivered.push(event),
+            SessionEvent::ToolOutput {
+                session_id: session.id,
+                tool_call_id: "call-1".to_owned(),
+                tail: "progress 1".to_owned(),
+            },
+        );
+
+        assert!(matches!(
+            delivered.as_slice(),
+            [SessionEvent::ToolOutput { tool_call_id, tail, .. }]
+                if tool_call_id == "call-1" && tail == "progress 1"
+        ));
+        assert!(
+            core.session_replay(session.id)
+                .expect("replay loads")
+                .events
+                .is_empty(),
+            "live tool output must not be inserted into session_events"
+        );
+    }
+
+    #[test]
+    fn redacts_live_tool_output_tail() {
+        let event = redact_tool_call_event(SessionEvent::ToolOutput {
+            session_id: Uuid::new_v4(),
+            tool_call_id: "call-1".to_owned(),
+            tail: "api_key=plain-secret\nstatus=ok".to_owned(),
+        });
+
+        let SessionEvent::ToolOutput { tail, .. } = event else {
+            panic!("expected tool output event");
+        };
+        assert!(!tail.contains("plain-secret"));
+        assert!(tail.contains("[REDACTED]"));
+        assert!(tail.contains("status=ok"));
+    }
+
+    #[test]
+    fn live_tool_output_window_trims_at_utf8_boundaries() {
+        let mut buffer = Vec::new();
+        let mut output = "前".repeat(12_000);
+        output.push_str("尾部");
+
+        append_live_tool_output(&mut buffer, output.as_bytes());
+
+        assert!(buffer.len() <= LIVE_TOOL_OUTPUT_WINDOW_BYTES);
+        std::str::from_utf8(&buffer).expect("trimmed buffer remains valid UTF-8");
+        let tail = live_tool_output_tail(&buffer);
+        assert!(tail.ends_with("尾部"));
+        assert!(!tail.contains('\u{fffd}'));
+        assert!(tail.len() <= LIVE_TOOL_OUTPUT_TAIL_BYTES);
     }
 
     #[test]
@@ -11332,6 +11540,26 @@ private material
     }
 
     #[test]
+    fn run_command_description_prefers_background_for_long_work() {
+        let run_command = tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "run_command")
+            .expect("run_command tool is declared");
+        assert!(run_command.description.contains("long-running work"));
+        assert!(run_command.description.contains("background=true"));
+        assert!(
+            run_command
+                .description
+                .contains("split the work into short verifiable steps")
+        );
+        assert!(
+            run_command.parameters["properties"]["background"]["description"]
+                .as_str()
+                .expect("background description")
+                .contains("long-running")
+        );
+    }
+
     fn context_management_tool_schemas_are_strict() {
         let definitions = tool_definitions()
             .into_iter()

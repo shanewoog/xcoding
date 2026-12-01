@@ -92,9 +92,15 @@ const READY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// must not be awaited without a bound or the tool call never returns.
 const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
+/// Receives raw bytes as a foreground command writes them.
+pub type ToolOutputObserver = Arc<dyn Fn(&[u8]) + Send + Sync + 'static>;
+
 /// Streams a child pipe into a shared buffer so output stays readable even when
 /// the reader thread cannot finish. Returns the buffer plus a completion flag.
-fn drain_pipe<R>(mut pipe: R) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>)
+fn drain_pipe<R>(
+    mut pipe: R,
+    observer: Option<ToolOutputObserver>,
+) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>)
 where
     R: Read + Send + 'static,
 {
@@ -112,6 +118,9 @@ where
                         sink.extend_from_slice(&chunk[..count]);
                     } else {
                         break;
+                    }
+                    if let Some(observer) = &observer {
+                        observer(&chunk[..count]);
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -734,15 +743,26 @@ impl ToolRegistry {
         tool_call: &ToolCall,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<ToolExecution, ToolError> {
+        self.execute_authorized_cancellable_with_output(tool_call, is_cancelled, None)
+    }
+
+    pub fn execute_authorized_cancellable_with_output(
+        &self,
+        tool_call: &ToolCall,
+        is_cancelled: &dyn Fn() -> bool,
+        on_output: Option<&ToolOutputObserver>,
+    ) -> Result<ToolExecution, ToolError> {
         match tool_call.name {
             ToolName::ListDir => self.list_dir(parse_arguments(&tool_call.arguments)?),
             ToolName::ReadFile => self.read_file(parse_arguments(&tool_call.arguments)?),
             ToolName::SearchCode => self.search_code(parse_arguments(&tool_call.arguments)?),
             ToolName::LoadSkill => self.load_skill(parse_arguments(&tool_call.arguments)?),
             ToolName::ApplyPatch => self.apply_patch(parse_arguments(&tool_call.arguments)?),
-            ToolName::RunCommand => {
-                self.run_command(parse_arguments(&tool_call.arguments)?, is_cancelled)
-            }
+            ToolName::RunCommand => self.run_command_with_output(
+                parse_arguments(&tool_call.arguments)?,
+                is_cancelled,
+                on_output,
+            ),
             ToolName::GitStatus => self.git_status(parse_arguments(&tool_call.arguments)?),
             ToolName::GitDiff => self.git_diff(parse_arguments(&tool_call.arguments)?),
             ToolName::GitLog => self.git_log(parse_arguments(&tool_call.arguments)?),
@@ -1190,6 +1210,15 @@ impl ToolRegistry {
         args: RunCommandArgs,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<ToolExecution, ToolError> {
+        self.run_command_with_output(args, is_cancelled, None)
+    }
+
+    fn run_command_with_output(
+        &self,
+        args: RunCommandArgs,
+        is_cancelled: &dyn Fn() -> bool,
+        on_output: Option<&ToolOutputObserver>,
+    ) -> Result<ToolExecution, ToolError> {
         let assessment = assess_command_with_lists(
             &args.executable,
             &args.args,
@@ -1383,8 +1412,8 @@ impl ToolRegistry {
 
         let stdout_pipe = child.stdout.take().expect("stdout pipe");
         let stderr_pipe = child.stderr.take().expect("stderr pipe");
-        let (stdout_buffer, stdout_done) = drain_pipe(stdout_pipe);
-        let (stderr_buffer, stderr_done) = drain_pipe(stderr_pipe);
+        let (stdout_buffer, stdout_done) = drain_pipe(stdout_pipe, on_output.cloned());
+        let (stderr_buffer, stderr_done) = drain_pipe(stderr_pipe, on_output.cloned());
 
         let timeout = args.effective_timeout();
         let deadline = Instant::now() + timeout;
@@ -5337,6 +5366,61 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("plain-secret")
+        );
+
+        fs::remove_dir_all(root).expect("workspace removes");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn run_command_observes_stdout_before_the_process_exits() {
+        let root = workspace();
+        fs::write(
+            root.join("stream-output.cmd"),
+            "@echo off\r\necho first-line\r\nping 127.0.0.1 -n 5 >nul\r\necho second-line\r\n",
+        )
+        .expect("script writes");
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let observer: ToolOutputObserver = Arc::new(move |chunk: &[u8]| {
+            let _ = tx.send(chunk.to_vec());
+        });
+        let command_root = root.clone();
+        let handle = std::thread::spawn(move || {
+            let tools = ToolRegistry::new(&command_root).expect("registry starts");
+            tools.run_command_with_output(
+                parse_arguments(&json!({
+                    "executable": "cmd",
+                    "args": ["/C", "stream-output.cmd"],
+                    "timeout_seconds": 10
+                }))
+                .expect("arguments parse"),
+                &|| false,
+                Some(&observer),
+            )
+        });
+
+        let first = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first output arrives while command is still running");
+        assert!(String::from_utf8_lossy(&first).contains("first-line"));
+        assert!(!String::from_utf8_lossy(&first).contains("second-line"));
+
+        let execution = handle
+            .join()
+            .expect("command thread joins")
+            .expect("command succeeds");
+        let mut streamed = first;
+        for chunk in rx.try_iter() {
+            streamed.extend_from_slice(&chunk);
+        }
+        let streamed = String::from_utf8_lossy(&streamed);
+        assert!(streamed.contains("second-line"));
+        assert_eq!(execution.output["success"], true);
+        assert!(
+            execution.output["stdout"]
+                .as_str()
+                .expect("stdout text")
+                .contains("second-line")
         );
 
         fs::remove_dir_all(root).expect("workspace removes");

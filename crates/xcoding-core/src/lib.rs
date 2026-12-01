@@ -1286,6 +1286,7 @@ fn build_replay_steps(events: &[PersistedSessionEvent]) -> Vec<ReplayStep> {
             | SessionEvent::StreamReset { .. }
             | SessionEvent::ModelCall { .. }
             | SessionEvent::MemoryCitations { .. }
+            | SessionEvent::ToolOutput { .. }
             | SessionEvent::ContextCompacted { .. } => {}
             SessionEvent::Error { message, .. } => {
                 steps.push(ReplayStep {
