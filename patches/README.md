@@ -4,6 +4,10 @@ This directory contains locally patched copies of upstream crates used by the
 Tauri Desktop shell. Each crate is a snapshot from the cargo registry with
 XCoding-specific modifications applied.
 
+> Compatibility floor: `tao >= 0.37.0` is required. Tao 0.35.x can deadlock the
+> UI thread when `PeekMessageW` re-enters keyboard handling while the global
+> `KEY_EVENT_BUILDERS` mutex is held.
+
 ## Why patch?
 
 XCoding needs `print_to_pdf` on the Tauri `Webview` to export browser content
@@ -14,10 +18,10 @@ not expose this capability.
 
 | Crate | Version | Modification |
 |-------|---------|-------------|
-| wry | 0.55.1 | Added `print_to_pdf` to `InnerWebView` and `WebView` using `ICoreWebView2_7::PrintToPdf` |
-| tauri-runtime | 2.11.3 | Added `print_to_pdf` to `WebviewDispatch` trait |
-| tauri-runtime-wry | 2.11.4 | Added `WebviewMessage::PrintToPdf` variant, dispatcher impl, and event loop handler |
-| tauri | 2.11.5 | Added `print_to_pdf` to public `Webview<R>` and mock runtime |
+| wry | 0.57.1 | Added `print_to_pdf` to `InnerWebView` and `WebView` using `ICoreWebView2_7::PrintToPdf` |
+| tauri-runtime | 2.12.2 | Added `print_to_pdf` to `WebviewDispatch` trait |
+| tauri-runtime-wry | 2.12.3 | Added `WebviewMessage::PrintToPdf` variant, dispatcher impl, and event loop handler |
+| tauri | 2.12.5 | Added `print_to_pdf` to public `Webview<R>` and mock runtime |
 
 ## How to refresh
 

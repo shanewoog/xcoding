@@ -4,7 +4,7 @@ $patchDir = Join-Path $Root "patches"
 New-Item -ItemType Directory -Path $patchDir -Force | Out-Null
 
 $registryBase = Join-Path $env:USERPROFILE ".cargo\registry\src\index.crates.io-1949cf8c6b5b557f"
-$crates = @("wry-0.55.1", "tauri-runtime-2.11.3", "tauri-runtime-wry-2.11.4", "tauri-2.11.5")
+$crates = @("wry-0.57.1", "tauri-runtime-2.12.2", "tauri-runtime-wry-2.12.3", "tauri-2.12.5")
 
 foreach ($name in $crates) {
     $src = Join-Path $registryBase $name
