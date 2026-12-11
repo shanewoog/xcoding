@@ -6147,7 +6147,7 @@ fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "apply_patch".to_owned(),
-            description: "Atomically replace a workspace-relative text file only when old_text exactly matches its current content. Use an empty old_text to create a new file.".to_owned(),
+            description: "Atomically replace a workspace-relative text file only when old_text equals the complete current file contents. This is a whole-file replacement, not a partial diff or snippet replacement. Use an empty old_text to create a new file.".to_owned(),
             parameters: json!({ "type": "object", "properties": { "path": { "type": "string" }, "old_text": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["path", "old_text", "new_text"] }),
         },
         ToolDefinition {

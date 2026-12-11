@@ -77,7 +77,7 @@ async function runAskRaceConflict(rpc, mock, workspace) {
   );
   assert.ok(failedEnd, "expected failed apply_patch tool_end");
   assert.match(String(failedEnd.summary), /patch conflict on \.xcoding[\\/]notes\.txt/i);
-  assert.match(String(failedEnd.summary), /re-read the file/i);
+  assert.match(String(failedEnd.summary), /read the whole file/i);
 
   const { detail } = await rpc.request("session.detail", { session_id: started.session.id });
   const toolMessage = detail.messages.find((message) => message.role === "tool");

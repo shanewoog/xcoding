@@ -361,7 +361,7 @@ function printEvent(event: SessionEvent): void {
         event.summary.toLowerCase().includes("patch conflict")
       ) {
         process.stderr.write(
-          "HINT: re-read the file and retry apply_patch with updated old_text.\n",
+          "HINT: apply_patch requires the complete current file as old_text, not a snippet. Read the whole file and retry.\n",
         );
       }
       return;

@@ -515,7 +515,7 @@ pub enum ToolError {
     #[error("permission was not granted")]
     PermissionDenied,
     #[error(
-        "patch conflict on {0}: file contents changed; re-read the file and retry with updated old_text"
+        "patch conflict on {0}: old_text must equal the complete current file, not a snippet; read the whole file and retry"
     )]
     PatchConflict(String),
     #[error("command arguments are invalid: {0}")]
@@ -572,7 +572,7 @@ impl ToolError {
         }
         if matches!(self, Self::PatchConflict(_)) {
             value["hint"] = json!(
-                "Re-read the file with read_file, then retry apply_patch using the current contents as old_text."
+                "apply_patch replaces the entire file. Re-read the complete file with read_file; old_text must equal the full current contents, not a code snippet."
             );
         }
         value
@@ -4724,7 +4724,7 @@ mod tests {
         assert!(matches!(error, ToolError::PatchConflict(_)));
         assert_eq!(error.code(), Some("patch_conflict"));
         assert!(
-            error.to_string().contains("re-read the file"),
+            error.to_string().contains("complete current file"),
             "error={}",
             error
         );
@@ -4762,6 +4762,11 @@ mod tests {
             "error={}",
             error
         );
+        assert!(
+            error.to_string().contains("complete current file"),
+            "error={}",
+            error
+        );
         let value = error.tool_result_value();
         assert_eq!(value["code"], "patch_conflict");
         assert_eq!(value["path"], "notes.txt");
@@ -4777,6 +4782,43 @@ mod tests {
             "current\n"
         );
 
+        fs::remove_dir_all(root).expect("workspace removes");
+    }
+
+    #[test]
+    fn partial_old_text_reports_complete_file_requirement() {
+        let root = workspace();
+        let tools = ToolRegistry::new(&root).expect("registry starts");
+        let path = root.join("partial.txt");
+        let current = "before\npartial snippet\nafter\n";
+        fs::write(&path, current).expect("seed file");
+
+        let error = tools
+            .execute_authorized(&ToolCall {
+                id: "partial-conflict".to_owned(),
+                name: ToolName::ApplyPatch,
+                arguments: json!({
+                    "path": "partial.txt",
+                    "old_text": "partial snippet\n",
+                    "new_text": "replacement\n"
+                }),
+            })
+            .expect_err("partial old_text is not a whole-file snapshot");
+        assert!(matches!(error, ToolError::PatchConflict(_)));
+        assert!(
+            error.to_string().contains("complete current file"),
+            "error={}",
+            error
+        );
+        let value = error.tool_result_value();
+        assert!(
+            value["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("entire file"),
+            "hint={value}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("file remains"), current);
         fs::remove_dir_all(root).expect("workspace removes");
     }
 

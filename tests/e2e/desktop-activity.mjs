@@ -51,7 +51,7 @@ function eventActivity(event, sequence) {
       id: event.tool_call?.id ?? sequence,
       label,
       detail: isConflict
-        ? "Re-read the file and retry apply_patch with updated old_text."
+        ? "apply_patch requires the complete current file as old_text, not a code snippet. Re-read the whole file and retry."
         : "",
       state,
       policy: isConflict ? "conflict" : classifyActivitySummary(label, state),
@@ -398,7 +398,7 @@ async function main() {
   assert.equal(activityPolicyBadge("conflict"), "CONFLICT");
   assert.equal(
     classifyActivitySummary(
-      "patch conflict on notes.txt: file contents changed; re-read the file and retry with updated old_text",
+      "patch conflict on notes.txt: old_text must equal the complete current file, not a snippet; read the whole file and retry",
       "failed",
     ),
     "conflict",
@@ -409,18 +409,18 @@ async function main() {
       tool_call: { id: "call_conflict", name: "apply_patch", arguments: { path: "notes.txt" } },
       success: false,
       summary:
-        "patch conflict on notes.txt: file contents changed; re-read the file and retry with updated old_text",
+        "patch conflict on notes.txt: old_text must equal the complete current file, not a snippet; read the whole file and retry",
     },
     "seq-conflict",
   );
   assert.equal(conflictItem.policy, "conflict");
-  assert.match(conflictItem.detail, /re-read the file/i);
+  assert.match(conflictItem.detail, /complete current file/i);
   assert.equal(activityPolicyBadge("running"), null);
   const conflictMerged = mergeActivity(
     {
       id: "conflict-1",
-      label: "patch conflict on notes.txt: file contents changed; re-read the file and retry with updated old_text",
-      detail: "Re-read the file and retry apply_patch with updated old_text.",
+      label: "patch conflict on notes.txt: old_text must equal the complete current file, not a snippet; read the whole file and retry",
+      detail: "apply_patch requires the complete current file as old_text, not a code snippet. Re-read the whole file and retry.",
       state: "failed",
       policy: "conflict",
     },
