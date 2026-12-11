@@ -277,6 +277,7 @@ $releaseGitPaths = @(
   "crates/xcoding-context/Cargo.toml",
   "crates/xcoding-context/src/compression.rs",
   "crates/xcoding-context/src/lib.rs",
+  "crates/xcoding-mcp/src/lib.rs",
   "crates/xcoding-store/Cargo.toml",
   "crates/xcoding-store/src/lib.rs",
   "crates/xcoding-tools/src/lib.rs",

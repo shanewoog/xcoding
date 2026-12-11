@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +20,8 @@ use thiserror::Error;
 pub const MCP_CONFIG_RELATIVE_PATH: &str = ".xcoding/mcp.json";
 pub const PLUGIN_CONFIG_FILE_NAME: &str = "plugins.json";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SERVERS: usize = 16;
 const MAX_TOOLS_PER_SERVER: usize = 64;
@@ -398,6 +402,8 @@ impl McpSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         for (key, value) in &config.env {
             command.env(key, value);
         }
