@@ -903,6 +903,23 @@ function contextWindowForModel(model: string, overrides?: Record<string, number>
   return DEFAULT_CONTEXT_WINDOW;
 }
 
+interface ReportedPromptTokens {
+  model: string;
+  tokens: number;
+}
+
+function reportedPromptTokensForModel(
+  reportedBySession: Record<string, ReportedPromptTokens>,
+  sessionId: string | null,
+  model: string,
+): number | undefined {
+  if (!sessionId) return undefined;
+  const reported = reportedBySession[sessionId];
+  if (!reported) return undefined;
+  const normalized = model.trim().toLowerCase();
+  return reported.model.trim().toLowerCase() === normalized ? reported.tokens : undefined;
+}
+
 function normalizeModelContextWindows(value: Record<string, number> | undefined | null): Record<string, number> {
   const result: Record<string, number> = {};
   if (!value) return result;
@@ -2359,7 +2376,7 @@ export function App() {
   const [modelCallLogs, setModelCallLogs] = useState<ModelCallLog[]>([]);
   const [modelCallLogsLoading, setModelCallLogsLoading] = useState(false);
   const [modelCallLogsError, setModelCallLogsError] = useState<string | null>(null);
-  const [reportedPromptTokensBySession, setReportedPromptTokensBySession] = useState<Record<string, number>>({});
+  const [reportedPromptTokensBySession, setReportedPromptTokensBySession] = useState<Record<string, ReportedPromptTokens>>({});
   const [runningSessionIds, setRunningSessionIds] = useState<string[]>([]);
   // Tasks that completed while the user was not looking at them; drives the sidebar green dot.
   const [completedUnseenSessionIds, setCompletedUnseenSessionIds] = useState<string[]>([]);
@@ -2804,9 +2821,11 @@ export function App() {
     const currentAdditions = estimateTextTokens(prompt)
       + composerTextFiles.reduce((total, file) => total + estimateTextTokens(file.content), 0)
       + composerImages.length * IMAGE_CONTEXT_TOKEN_ESTIMATE;
-    const reportedPromptTokens = activeSessionId
-      ? reportedPromptTokensBySession[activeSessionId]
-      : undefined;
+    const reportedPromptTokens = reportedPromptTokensForModel(
+      reportedPromptTokensBySession,
+      activeSessionId,
+      model,
+    );
     const estimatedUsed = SYSTEM_CONTEXT_TOKEN_RESERVE
       + (contextCompactionSummary ? estimateTextTokens(contextCompactionSummary) : 0)
       + estimateTextTokens(streamedText)
@@ -3450,10 +3469,16 @@ export function App() {
           && item.event.prompt_tokens > 0
         ));
       if (latestReportedPromptTokens?.event.type === "model_call" && latestReportedPromptTokens.event.prompt_tokens) {
-        const reported = latestReportedPromptTokens.event.prompt_tokens;
-        setReportedPromptTokensBySession((current) => current[sessionId] === reported
-          ? current
-          : { ...current, [sessionId]: reported });
+        const reported = {
+          model: latestReportedPromptTokens.event.model.trim().toLowerCase(),
+          tokens: latestReportedPromptTokens.event.prompt_tokens,
+        };
+        setReportedPromptTokensBySession((current) => {
+          const previous = current[sessionId];
+          return previous?.model === reported.model && previous.tokens === reported.tokens
+            ? current
+            : { ...current, [sessionId]: reported };
+        });
       }
       const liveStream = streamedTextBySessionRef.current.get(sessionId) ?? "";
       setStreamedText(liveStream);
@@ -3765,9 +3790,16 @@ export function App() {
         }));
       }
       if (payload.type === "model_call" && payload.prompt_tokens && payload.prompt_tokens > 0) {
-        setReportedPromptTokensBySession((current) => current[sid] === payload.prompt_tokens
-          ? current
-          : { ...current, [sid]: payload.prompt_tokens! });
+        const reported = {
+          model: payload.model.trim().toLowerCase(),
+          tokens: payload.prompt_tokens,
+        };
+        setReportedPromptTokensBySession((current) => {
+          const previous = current[sid];
+          return previous?.model === reported.model && previous.tokens === reported.tokens
+            ? current
+            : { ...current, [sid]: reported };
+        });
       }
       if (payload.type === "context_compacted" && isActive) {
         setCompactedMessageCount(payload.compacted_message_count);
@@ -8328,79 +8360,8 @@ export function App() {
             activity={activity}
             locale={locale}
           />
-          {runStatus ? (
-            <details
-              className={`run-status run-status-${runStatus.phase}`}
-              open={runStatusExpanded}
-              onToggle={(event) => setRunStatusExpanded(event.currentTarget.open)}
-            >
-              <summary
-                title={`${t(locale, "run.elapsed", { elapsed: formatRunElapsed(runStatus.startedAt, runStatusClock) })} · ${
-                  runStatus.phase === "thinking"
-                    ? t(locale, "run.thinking")
-                    : runStatus.phase === "retrying"
-                      ? t(locale, "run.reconnecting", {
-                        attempt: runStatus.retryAttempt ?? 1,
-                        max: runStatus.retryMaxAttempts ?? 5,
-                      })
-                      : t(locale, "activity.agentError")
-                }`}
-              >
-                <span
-                  className={`run-status-dots${runStatus.phase === "failed" ? " failed" : ""}`}
-                  aria-hidden="true"
-                >
-                  {runStatus.phase === "failed" ? "!" : <><i /><i /><i /></>}
-                </span>
-                {runStatus.phase !== "failed" && plan.length > 0 && currentPlanStepIndex >= 0 ? (
-                  <span>{t(locale, "run.stepProgress", {
-                    current: String(currentPlanStepIndex + 1),
-                    total: String(plan.length),
-                  })}</span>
-                ) : (
-                  <span>
-                    {runStatus.phase === "failed"
-                      ? t(locale, "activity.agentError")
-                      : t(locale, "run.elapsed", { elapsed: formatRunElapsed(runStatus.startedAt, runStatusClock) })}
-                  </span>
-                )}
-              </summary>
-              <div className="run-status-popover">
-                {plan.length > 0 && currentPlanStepIndex >= 0 ? (
-                  <ol className="run-plan-list" aria-label={t(locale, "run.planLabel")}>
-                    {plan.map((step, index) => {
-                      // An explicit done status wins, so a model plan that finishes steps
-                      // out of order still renders them as finished.
-                      const state = step.status === "done"
-                        ? "done"
-                        : index === currentPlanStepIndex
-                          ? (runStatus.phase === "failed" ? "failed" : "current")
-                          : index < currentPlanStepIndex
-                            ? "done"
-                            : "pending";
-                      return (
-                        <li className={`run-plan-step ${state}`} key={step.id}>
-                          <span className="run-plan-marker" aria-hidden="true">
-                            {state === "done" ? "✓" : state === "failed" ? "!" : state === "current" ? "●" : "○"}
-                          </span>
-                          <span>{runPlanStepDescription(step, locale)}</span>
-                        </li>
-                      );
-                    })}
-                  </ol>
-                ) : null}
-                {latestActivity ? <p className={`run-status-activity ${latestActivity.state}`}>{latestActivity.label}</p> : null}
-                {runStatus.detail ? <p className="run-status-detail">{runStatus.detail}</p> : null}
-                {streamedText ? (
-                  <div className="run-status-process streaming">
-                    <div className="message-body">
-                      <AssistantMessageBody content={streamedText} onOpenLink={openAssistantLink} />
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            </details>
-          ) : streamedText ? (
+
+          {!runStatus && streamedText ? (
             <article className="message message-assistant streaming">
               <div className="message-body"><AssistantMessageBody content={streamedText} onOpenLink={openAssistantLink} /></div>
             </article>
@@ -8509,6 +8470,80 @@ export function App() {
             </section>
           );
         })() : null}
+        {runStatus ? (
+          <details
+            className={`run-status run-status-${runStatus.phase}`}
+            open={runStatusExpanded}
+            onToggle={(event) => setRunStatusExpanded(event.currentTarget.open)}
+          >
+            <summary
+              title={`${t(locale, "run.elapsed", { elapsed: formatRunElapsed(runStatus.startedAt, runStatusClock) })} · ${
+                runStatus.phase === "thinking"
+                  ? t(locale, "run.thinking")
+                  : runStatus.phase === "retrying"
+                    ? t(locale, "run.reconnecting", {
+                      attempt: runStatus.retryAttempt ?? 1,
+                      max: runStatus.retryMaxAttempts ?? 5,
+                    })
+                    : t(locale, "activity.agentError")
+              }`}
+            >
+              <span
+                className={`run-status-dots${runStatus.phase === "failed" ? " failed" : ""}`}
+                aria-hidden="true"
+              >
+                {runStatus.phase === "failed" ? "!" : <><i /><i /><i /></>}
+              </span>
+              {runStatus.phase !== "failed" && plan.length > 0 && currentPlanStepIndex >= 0 ? (
+                <span>{t(locale, "run.stepProgress", {
+                  current: String(currentPlanStepIndex + 1),
+                  total: String(plan.length),
+                })}</span>
+              ) : (
+                <span>
+                  {runStatus.phase === "failed"
+                    ? t(locale, "activity.agentError")
+                    : t(locale, "run.elapsed", { elapsed: formatRunElapsed(runStatus.startedAt, runStatusClock) })}
+                </span>
+              )}
+            </summary>
+            <div className="run-status-popover">
+              {plan.length > 0 && currentPlanStepIndex >= 0 ? (
+                <ol className="run-plan-list" aria-label={t(locale, "run.planLabel")}>
+                  {plan.map((step, index) => {
+                    // An explicit done status wins, so a model plan that finishes steps
+                    // out of order still renders them as finished.
+                    const state = step.status === "done"
+                      ? "done"
+                      : index === currentPlanStepIndex
+                        ? (runStatus.phase === "failed" ? "failed" : "current")
+                        : index < currentPlanStepIndex
+                          ? "done"
+                          : "pending";
+                    return (
+                      <li className={`run-plan-step ${state}`} key={step.id}>
+                        <span className="run-plan-marker" aria-hidden="true">
+                          {state === "done" ? "✓" : state === "failed" ? "!" : state === "current" ? "●" : "○"}
+                        </span>
+                        <span>{runPlanStepDescription(step, locale)}</span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              ) : null}
+              {latestActivity ? <p className={`run-status-activity ${latestActivity.state}`}>{latestActivity.label}</p> : null}
+              {runStatus.detail ? <p className="run-status-detail">{runStatus.detail}</p> : null}
+              {streamedText ? (
+                <div className="run-status-process streaming">
+                  <div className="message-body">
+                    <AssistantMessageBody content={streamedText} onOpenLink={openAssistantLink} />
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </details>
+        ) : null}
+
         <form className="composer" onSubmit={submit}>
           {!conversationAtBottom ? (
             <button

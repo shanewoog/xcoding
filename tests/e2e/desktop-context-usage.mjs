@@ -6,6 +6,20 @@ import ts from "typescript";
 
 const app = await readFile(new URL("../../apps/desktop/src/App.tsx", import.meta.url), "utf8");
 const source = ts.createSourceFile("App.tsx", app, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+function findFunctionDeclaration(name) {
+  let found = null;
+  function search(node) {
+    if (found) return;
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) {
+      found = node;
+      return;
+    }
+    ts.forEachChild(node, search);
+  }
+  search(source);
+  return found;
+}
+
 const effects = [];
 function visit(node) {
   if (ts.isCallExpression(node) && node.expression.getText(source) === "useEffect") {
@@ -42,6 +56,38 @@ assert.ok(
   app.includes("context.reportedUsage"),
   "the popover must distinguish provider-reported usage from local estimates",
 );
+
+const reportedPromptTokensFn = findFunctionDeclaration("reportedPromptTokensForModel");
+assert.ok(reportedPromptTokensFn, "context usage should select reported tokens for the current model");
+const reportedPromptTokensForModel = runInNewContext(
+  ts.transpileModule(reportedPromptTokensFn.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText + "\nreportedPromptTokensForModel;",
+  {},
+);
+const reported = {
+  session: { model: "deepseek-v4.1-flash", tokens: 447797 },
+};
+assert.equal(
+  reportedPromptTokensForModel(reported, "session", "gpt-6.1-sol"),
+  undefined,
+  "reported usage from a different model must not be shown",
+);
+assert.equal(
+  reportedPromptTokensForModel(reported, "session", "deepseek-v4.1-flash"),
+  447797,
+  "reported usage should be reused when switching back to the same model",
+);
+assert.equal(
+  reportedPromptTokensForModel(reported, "session", " DeepSeek-V4.1-Flash "),
+  447797,
+  "model matching should ignore case and surrounding whitespace",
+);
+assert.ok(
+  app.includes("payload.model") && app.includes("tokens: payload.prompt_tokens"),
+  "live model-call events must store the model alongside reported prompt tokens",
+);
+
 mock.timers.enable({ apis: ["setTimeout"] });
 try {
   const updates = [];
@@ -99,4 +145,4 @@ try {
   mock.timers.reset();
 }
 
-console.log("Desktop context usage auto-close regression passed.");
+console.log("Desktop context usage regression passed.");

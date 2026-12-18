@@ -656,14 +656,13 @@ button:hover:not(:disabled) { background: var(--accent); border-color: var(--acc
 
 .run-status {
   align-items: center;
-  align-self: center;
-  bottom: 0.35rem;
   color: var(--text-secondary);
   display: flex;
   flex-direction: column-reverse;
   font-size: 0.82rem;
+  justify-self: center;
   max-width: min(100%, 50rem);
-  position: sticky;
+  position: relative;
   z-index: 8;
 }
 .run-status summary {
@@ -716,10 +715,13 @@ button:hover:not(:disabled) { background: var(--accent); border-color: var(--acc
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 0.8rem;
+  bottom: calc(100% + 0.45rem);
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.38);
-  margin-bottom: 0.45rem;
+  left: 50%;
   max-height: min(58vh, 32rem);
   overflow: auto;
+  position: absolute;
+  transform: translateX(-50%);
   width: min(34rem, calc(100vw - 3rem));
 }
 .run-plan-list {

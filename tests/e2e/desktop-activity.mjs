@@ -157,7 +157,37 @@ async function main() {
       continuationStart.indexOf("setActivity([]);"),
     "the stale plan must be cleared before current-turn activity renders",
   );
-  assert.ok(cssSource.includes("position: sticky"), "run status should stay visible while the conversation scrolls");
+  const layoutConversationStart = appSource.indexOf('className="conversation"');
+  const layoutChatBottomStart = appSource.indexOf('<div className="chat-bottom">', layoutConversationStart);
+  const layoutComposerStart = appSource.indexOf('<form className="composer"', layoutChatBottomStart);
+  assert.ok(
+    layoutConversationStart >= 0 && layoutChatBottomStart > layoutConversationStart && layoutComposerStart > layoutChatBottomStart,
+    "App must have conversation, chat-bottom, and composer layout boundaries",
+  );
+  const layoutConversationSource = appSource.slice(layoutConversationStart, layoutChatBottomStart);
+  const runStatusDockStart = appSource.indexOf('className={`run-status ', layoutChatBottomStart);
+  assert.ok(
+    runStatusDockStart >= 0 && runStatusDockStart < layoutComposerStart,
+    "run status must be docked in chat-bottom above the composer",
+  );
+  assert.ok(
+    !layoutConversationSource.includes('className={`run-status '),
+    "run status must stay outside the scrollable conversation",
+  );
+  const runStatusRule = cssSource.match(/\.run-status\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    runStatusRule && !runStatusRule.includes("position: sticky"),
+    "run status dock must not depend on sticky positioning",
+  );
+  assert.ok(
+    runStatusRule.includes("justify-self: center"),
+    "run status dock must remain centered in chat-bottom",
+  );
+  const runStatusPopoverRule = cssSource.match(/\.run-status-popover\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    runStatusPopoverRule.includes("position: absolute"),
+    "run status details must overlay the conversation without resizing the composer dock",
+  );
 
   // A new task is collapsed by default, but incoming stream updates must not
   // override a user opening the live thinking/status details panel.
